@@ -1,89 +1,76 @@
-import requests
-import zipfile
+"""Download and extract the DCASE2024 Task 2 development dataset."""
+
 import os
+import zipfile
+
+import requests
 from tqdm import tqdm
 
+DATA_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEVELOP_URL = "https://seafile.cloud.uni-hannover.de/f/451c8bf1f0074684a442/?dl=1"
+DEVELOP_MACHINES = ["bearing", "fan", "gearbox", "slider", "ToyCar", "ToyTrain", "valve"]
 
-# function to download the zipfile data
-def download_zip(url, path_output):
 
-    # download zip directory develop
-    try:
-        # Send a request to the URL
-        response = requests.get(url, stream=True)
-        response.raise_for_status()  # Check if the request was successful
+def extract_zip(path_zip, path_output, remove=True):
+    """Extract a ZIP archive.
 
-        # Save the ZIP file temporarily
-        zip_file_path = "{}.zip".format(path_output.split("/")[-1])
-        with open(zip_file_path, "wb") as file:
-            for chunk in response.iter_content(chunk_size=8192):
+    Args:
+        path_zip (str): Path of the ZIP archive.
+        path_output (str): Directory to extract into.
+        remove (bool): Delete the archive after extraction.
+    """
+    with zipfile.ZipFile(path_zip, "r") as zip_ref:
+        zip_ref.extractall(path_output)
+    if remove:
+        os.remove(path_zip)
+
+
+def download_and_extract(url, path_output):
+    """Download a ZIP archive and extract it.
+
+    Args:
+        url (str): URL of the ZIP archive.
+        path_output (str): Directory to extract into; created if missing.
+
+    Raises:
+        requests.HTTPError: If the download fails.
+        zipfile.BadZipFile: If the downloaded file is not a ZIP archive.
+    """
+    os.makedirs(path_output, exist_ok=True)
+    path_zip = os.path.join(path_output, "_download.zip")
+
+    with requests.get(url, stream=True, timeout=60) as response:
+        response.raise_for_status()
+        with open(path_zip, "wb") as file:
+            for chunk in response.iter_content(chunk_size=1 << 20):
                 file.write(chunk)
 
-        # Extract the contents of the ZIP file
-        unzip(path_zip_file=zip_file_path, path_output=path_output)
-
-    except requests.exceptions.RequestException as e:
-        print(f"Failed to download ZIP file: {e}")
-    except zipfile.BadZipFile:
-        print(f"Failed to extract: Not a valid ZIP file")
+    extract_zip(path_zip, path_output)
 
 
-# unzip data
-def unzip(path_zip_file, path_output):
-    try:
-        # Open the ZIP file
-        with zipfile.ZipFile(path_zip_file, "r") as zip_ref:
-            # Extract all files to the specified directory
-            zip_ref.extractall(path_output)
-            print(
-                f"ZIP file '{path_zip_file}' extracted successfully to '{path_output}'"
-            )
+def download_develop_data(data_root=DATA_ROOT, data_name="develop"):
+    """Download the development dataset unless every machine folder exists.
 
-        # Remove the temporary ZIP file
-        os.remove(path_zip_file)
+    The downloaded archive holds one ZIP per machine, which are extracted too.
 
-    except zipfile.BadZipFile:
-        print(f"Error: '{path_zip_file}' is not a valid ZIP file")
+    Args:
+        data_root (str): Directory that holds the dataset folder.
+        data_name (str): Name of the dataset folder.
 
+    Returns:
+        str: Path of the dataset folder.
+    """
+    path_data = os.path.join(data_root, data_name)
+    if all(os.path.isdir(os.path.join(path_data, m)) for m in DEVELOP_MACHINES):
+        return path_data
 
-# download data function
-def download_data_unzip(data_name, url=None, data_machine=None):
+    download_and_extract(DEVELOP_URL, path_data)
+    machine_zips = sorted(f for f in os.listdir(path_data) if f.endswith(".zip"))
+    for name in tqdm(machine_zips, desc=f"Unzipping {data_name} machine files"):
+        extract_zip(os.path.join(path_data, name), path_data)
 
-    # data directory path
-    path_data_directory = os.path.dirname(os.path.abspath(__file__))
-
-    # data path
-    path_data = os.path.join(path_data_directory, data_name)
-
-    # check if exist
-    machine_output_path = [os.path.join(path_data, m) for m in data_machine]
-    check_machine = [os.path.exists(mp) for mp in machine_output_path]
-
-    # downlaod the zip
-    if not os.path.exists(path_data) or not all(check_machine):
-        download_zip(url=url, path_output=path_data)
-        path_machine_zip = [os.path.join(path_data, i) for i in os.listdir(path_data)]
-
-        # unzip each machine
-        for mp_zip in tqdm(
-            path_machine_zip,
-            total=len(path_machine_zip),
-            desc="Unzipping {} machine files".format(data_name),
-        ):
-            unzip(path_zip_file=mp_zip, path_output=path_data)
-
-    else:
-        print(f"{path_data} is already downloaded")
-        for mp in machine_output_path:
-            print(f"{mp} is already downloaded")
+    return path_data
 
 
-# develop dataset
-develop_name = "develop"
-develop_url = "https://seafile.cloud.uni-hannover.de/f/451c8bf1f0074684a442/?dl=1"
-develop_machine = ["bearing", "fan", "gearbox", "slider", "ToyCar", "ToyTrain", "valve"]
-download_data_unzip(
-    data_name=develop_name,
-    data_machine=develop_machine,
-    url=develop_url,
-)
+if __name__ == "__main__":
+    print(download_develop_data())

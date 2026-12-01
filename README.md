@@ -15,6 +15,32 @@ conda env create -f environment.yml
 source activate dcase
 ```
 
+## Usage
+`main.py` runs the whole pipeline. Missing data and the pretrained BEATs checkpoint are downloaded automatically.
+```bash
+python main.py                    # data preparation, training and visualisation
+python main.py --stage data       # download, crop to 10 s, augmentation + SMOTE
+python main.py --stage train      # fine-tune BEATs, k-NN anomaly scores, save checkpoint
+python main.py --stage visualize --pretrained-file <checkpoint>.pth --method umap --type-data test
+python main.py --help             # all hyperparameters
+```
+Training logs to [Neptune](https://neptune.ai). Set the `NEPTUNE_API_TOKEN` environment variable, or run with `--neptune-mode offline` (or `debug`) to train without an account. Checkpoints, cached embeddings and HTML plots are saved to `models/pretrained_models/`.
+
+## Project structure
+```
+main.py                         entry point of the pipeline
+data/
+    download_data.py            download the development dataset
+    preprocessing.py            read .wav clips, labels, augmentation and SMOTE
+models/
+    download_models.py          download the pretrained BEATs checkpoint
+    beats/                      BEATs encoder (microsoft/unilm) and pooling head
+    loss.py                     AdaCos and ArcFace losses
+    train.py                    training, k-NN anomaly detection, AUC/pAUC
+    visualize_embedding.py      3-D UMAP / t-SNE plots of the embeddings
+visualize/                      data exploration notebook
+```
+
 # Datasets
 ![data_img](data_img.png)
 
@@ -54,15 +80,15 @@ Optimizing hyperparameters in this task is not trivial in the approach we follow
 Therefore, to optimize the hyperparameters, we will use cross validation with k fold equal to 5. Each split will include only 5 out of 7 machines and train_data will be taken from smote_data and val_data will be taken from test_data of the selected machines. In each split, the model training will be done similarly to get the hmean value for 5 machines. The average of all hmean for 5 splits will be the kriterium for choosing the best hyperparameter.
 
 ## Running code
-To run the code, please type this command to terminal.
+To run the code, please type this command to terminal (see [Usage](#usage) for all stages and options).
 ```bash
-python models/train.py
+python main.py
 ```
 
 ## References
 <a id="1">[1]</a>
 T. Nishida et al.
-[Task 2 DCASE2024 Challenge: Anomalous sound detection ](https://github.com/domenVres/Robust-LIME-SHAP-and-IME/tree/master)
+[Task 2 DCASE2024 Challenge: Anomalous sound detection](https://dcase.community/challenge2024/task-first-shot-unsupervised-anomalous-sound-detection-for-machine-condition-monitoring)
 
 <a id="1">[2]</a>
 Zhiqiang Lv et al.

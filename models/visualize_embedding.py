@@ -1,458 +1,161 @@
-import torch
-from torch.utils.data import DataLoader
-from beats.beats_custom import BEATsCustom
+"""3-D visualisation of trained embeddings with UMAP or t-SNE."""
+
 import os
+
 import numpy as np
-from train import AnomalyDetection
-from loss import AdaCosLoss, ArcFaceLoss
-from umap import UMAP
-from sklearn.manifold import TSNE
-from plotly.subplots import make_subplots
 import plotly.graph_objects as go
-import plotly.express as px
-from sklearn.neighbors import NearestNeighbors
-from sklearn.preprocessing import StandardScaler
+import torch
+from plotly.subplots import make_subplots
+from sklearn.manifold import TSNE
+from umap import UMAP
+
+from models.train import AnomalyDetection
 
 
-# class Visualize Embedding for emb_size = 3
 class VisualizeEmbedding(AnomalyDetection):
-    def __init__(self, data_name, seed):
-        super().__init__(data_name, seed)
+    """Embed the data with a trained checkpoint and plot it in 3-D.
 
-    def load_pretrained_model(self, pretrained_file: str):
+    Embeddings, 3-D projections and plots are cached next to the checkpoint
+    as ``<checkpoint>_pretrained_embedding[_<method>][_<type_data>.html]``.
+    Takes the same arguments as :class:`AnomalyDetection`.
+    """
+
+    def load_pretrained_model(self, pretrained_file):
+        """Load a checkpoint saved by :meth:`AnomalyDetection.save_pretrained_model_loss`.
+
+        Args:
+            pretrained_file (str): Checkpoint file name in ``path_pretrained_models_directory``.
+
+        Returns:
+            tuple: Model, loss, k-NN models and hyperparameters.
         """
-        load the pretrained model
-        """
-        # load the state_dict given the pretrained_file
-        pretrained_path = os.path.join(
-            self.path_pretrained_models_directory, pretrained_file
-        )
-        loaded_dict = torch.load(pretrained_path, map_location=self.device)
-
-        # extract the state dict of each model from dictionary keys
-        model_state_dict = loaded_dict["model_state_dict"]
-        loss_state_dict = loaded_dict["loss_state_dict"]
-        knn = loaded_dict["knn_pretrained"]
-        scaler = loaded_dict["scaler_pretrained"]
-        hyperparameters = loaded_dict["hyperparameters"]
-
-        # load model neural network
+        pretrained_path = os.path.join(self.path_pretrained_models_directory, pretrained_file)
+        checkpoint = torch.load(pretrained_path, map_location=self.device, weights_only=False)
+        hyperparameters = checkpoint["hyperparameters"]
         emb_size = hyperparameters["emb_size"]
-        lora = hyperparameters["lora"]
-        if lora:
-            r = hyperparameters["r"]
-            lora_alpha = hyperparameters["lora_alpha"]
-            lora_dropout = hyperparameters["lora_dropout"]
-            model = self.load_model(
-                emb_size=emb_size,
-                r=r,
-                lora=lora,
-                lora_alpha=lora_alpha,
-                lora_dropout=lora_dropout,
-            )
-        else:
-            model = self.load_model(emb_size=emb_size)
-        model.load_state_dict(model_state_dict)
-        model = model.to(self.device)
 
-        # load loss
-        loss_type = hyperparameters["loss_type"]
-        if loss_type == "adacos":
-            loss = AdaCosLoss(
-                num_classes=self.num_classes_attribute(), emb_size=emb_size
-            )
-        elif loss_type == "arcface":
-            margin = hyperparameters["margin"]
-            scale = hyperparameters["scale"]
-            loss = ArcFaceLoss(
-                num_classes=self.num_classes_attribute(),
-                emb_size=emb_size,
-                margin=margin,
-                scale=scale,
-            )
-        loss.load_state_dict(loss_state_dict)
-        loss = loss.to(self.device)
+        model = self.load_model(emb_size=emb_size)
+        model.load_state_dict(checkpoint["model_state_dict"])
 
-        return model, loss, knn, scaler, hyperparameters
+        # older checkpoints store the ArcFace scale as "scaler"
+        scale = hyperparameters.get("scale", hyperparameters.get("scaler"))
+        loss = self.load_loss(hyperparameters["loss_type"], emb_size, margin=hyperparameters.get("margin"), scale=scale)
+        loss.load_state_dict(checkpoint["loss_state_dict"])
 
-    def get_pretrained_embedding(self, pretrained_file: str):
+        return model.to(self.device), loss.to(self.device), checkpoint["knn_pretrained"], hyperparameters
+
+    def path_pretrained_embedding(self, pretrained_file, method=None):
+        """Return the cache path of the embeddings, or of their projection with ``method``."""
+        name = os.path.splitext(pretrained_file)[0] + "_pretrained_embedding"
+        if method is not None:
+            name += f"_{method}"
+        return os.path.join(self.path_pretrained_models_directory, name + ".pth")
+
+    def get_pretrained_embedding(self, pretrained_file):
+        """Return the embeddings and labels of the SMOTE, train and test data (cached).
+
+        Args:
+            pretrained_file (str): Checkpoint file name.
+
+        Returns:
+            dict[str, list[np.ndarray]]: ``{split: [embedding, y_true, y_pred]}``
+            with ``split`` in ``smote``, ``train``, ``test`` and attribute labels.
         """
-        evaluation model and loss to get the embedding, y_true and y_pred array
-        """
-        # path of pretrained embedding
-        path_pretrained_embedding = self.path_pretrained_embedding(
-            pretrained_file=pretrained_file
-        )
+        path = self.path_pretrained_embedding(pretrained_file)
+        if os.path.exists(path):
+            return torch.load(path, weights_only=False)
 
-        # check if exsist
-        if not os.path.exists(path_pretrained_embedding):
+        model, loss, _, hyperparameters = self.load_pretrained_model(pretrained_file)
+        datasets = self.load_dataset_tensor(k_smote=hyperparameters["k_smote"])
+        batch_size = 8 if self.small_gpu else hyperparameters["batch_size"]
 
-            # load pretrained model
-            (
-                model,
-                loss,
-                knn,
-                scaler,
-                hyperparameters,
-            ) = self.load_pretrained_model(pretrained_file=pretrained_file)
+        pretrained_embedding = {}
+        for split, dataset in zip(["smote", "train", "test"], datasets):
+            embedding, y_true, y_pred = self.predict(model, loss, self.data_loader(dataset, batch_size))
+            if y_true.ndim == 2:  # keep the attribute column
+                y_true = y_true[:, 1]
+            pretrained_embedding[split] = [embedding, y_true, y_pred]
 
-            # load dataset as TensorDataset
-            k_smote = hyperparameters["k_smote"]
-            dataset_smote, train_dataset_attribute, test_dataset_attribute = (
-                self.load_dataset_tensor(k_smote=k_smote)
-            )
-
-            # load dataset as Dataloader
-            batch_size = 8 if self.vram < 23 else hyperparameters["batch_size"]
-
-            dataloader_smote_attribute = self.data_loader(
-                dataset=dataset_smote, batch_size=batch_size
-            )
-            dataloader_train_attribute = self.data_loader(
-                dataset=train_dataset_attribute, batch_size=batch_size
-            )
-            dataloader_test_attribute = self.data_loader(
-                dataset=test_dataset_attribute, batch_size=batch_size
-            )
-
-            # get the embedding, y_true and y_pred_label_array
-            embedding_smote, y_true_smote, y_pred_smote = self.get_prediction(
-                dataloader_attribute=dataloader_smote_attribute,
-                model=model,
-                loss=loss,
-                hyperparameters=hyperparameters,
-            )
-
-            embedding_train, y_true_train, y_pred_train = self.get_prediction(
-                dataloader_attribute=dataloader_train_attribute,
-                model=model,
-                loss=loss,
-                hyperparameters=hyperparameters,
-            )
-
-            embedding_test, y_true_test, y_pred_test = self.get_prediction(
-                dataloader_attribute=dataloader_test_attribute,
-                model=model,
-                loss=loss,
-                hyperparameters=hyperparameters,
-            )
-
-            # save the file in directory pretrained_models
-            pretrained_embedding = {
-                "smote": [embedding_smote, y_true_smote, y_pred_smote],
-                "train": [embedding_train, y_true_train, y_pred_train],
-                "test": [embedding_test, y_true_test, y_pred_test],
-                "hyperparameters": hyperparameters,
-            }
-
-            torch.save(pretrained_embedding, path_pretrained_embedding)
-
-        else:
-            pretrained_embedding = torch.load(path_pretrained_embedding)
-
+        torch.save(pretrained_embedding, path)
         return pretrained_embedding
 
-    def path_pretrained_embedding(self, pretrained_file: str):
+    def dimension_reduction(self, pretrained_file, method="umap"):
+        """Project the embeddings of every split to 3-D and normalise them to unit length (cached).
+
+        Args:
+            pretrained_file (str): Checkpoint file name.
+            method (str): ``"umap"`` or ``"tsne"``.
+
+        Returns:
+            dict[str, np.ndarray]: ``{split: (n, 3) array}``.
         """
-        path and name of pretrained embedding given the pretrained_file
-        """
-        # get the pretrained_embedding_name
-        pretrained_file = pretrained_file.split(".pth")[0]
-        name_pretrained_emnbedding = pretrained_file + "_pretrained_embedding" + ".pth"
+        path = self.path_pretrained_embedding(pretrained_file, method)
+        if os.path.exists(path):
+            return torch.load(path, weights_only=False)
 
-        # path pretrained embedding
-        path_pretrained_embedding = os.path.join(
-            self.path_pretrained_models_directory, name_pretrained_emnbedding
-        )
-
-        return path_pretrained_embedding
-
-    def get_prediction(
-        self,
-        dataloader_attribute: DataLoader,
-        model: BEATsCustom,
-        loss: AdaCosLoss,
-        hyperparameters: dict,
-        knn=None,
-        scaler=None,
-        anomaly_detection=False,
-    ):
-        """
-        get the label prediction given dataset, model, loss
-        """
-        # create array for y_pred and y_true
-        emb_size = hyperparameters["emb_size"]
-        len_dataset = dataloader_attribute.dataset.tensors[0].shape[0]
-        check_y_shape = len(dataloader_attribute.dataset.tensors[1].shape)
-
-        batch_size = 8 if self.vram < 23 else hyperparameters["batch_size"]
-        y_pred_label_array = np.empty(shape=(len_dataset,))
-        y_true_array = np.empty(shape=(len_dataset,))
-        embedding_array = np.empty(shape=(len_dataset, emb_size))
-
-        # evaluation mode
-        model.eval()
-        loss.eval()
-
-        with torch.no_grad():
-            for iter_eval, (X, y) in enumerate(dataloader_attribute):
-
-                # X to device
-                X = X.to(self.device)
-                y = y.to(self.device) if check_y_shape == 1 else y[:, 1].to(self.device)
-
-                # forward pass
-                embedding = model(X)
-
-                # pred the label
-                y_pred_label = loss.pred_labels(embedding=embedding, y_true=y)
-
-                # save it to array
-                embedding_array[
-                    iter_eval * batch_size : iter_eval * batch_size + batch_size
-                ] = embedding.cpu().numpy()
-                y_true_array[
-                    iter_eval * batch_size : iter_eval * batch_size + batch_size
-                ] = y.cpu().numpy()
-                y_pred_label_array[
-                    iter_eval * batch_size : iter_eval * batch_size + batch_size
-                ] = y_pred_label.cpu().numpy()
-
-        return embedding_array, y_true_array, y_pred_label_array
-
-    def dimension_reduction(self, pretrained_file: str, method: str = "umap"):
-        """
-        visualize the embedding given the pretrained_file, type_data and method
-        """
-        # path demension reduction
-        path_embedding_dimension_reduction = self.path_embedding_dimension_reduction(
-            pretrained_file=pretrained_file, method=method
-        )
-
-        # if not then train with method to reduce the dimension
-        if not os.path.exists(path_embedding_dimension_reduction):
-            if method == "umap":
-                method = UMAP(n_components=3, random_state=self.seed)
-            elif method == "tsne":
-                method = TSNE(n_components=3, random_state=self.seed)
-
-            # load the pretrained embedding
-            pretrained_embedding = self.get_pretrained_embedding(
-                pretrained_file=pretrained_file
-            )
-
-            # calculate the dimension reduction and normalize
-            embedding_dimension_reduction = {}
-            for type_data, array in pretrained_embedding.items():
-                if type(array) == list:
-                    embedding, y_true, y_pred = array
-                    embedding_reduction = method.fit_transform(embedding)
-                    embedding_reduction_normalize = self.l2_normalization(
-                        embedding=embedding_reduction
-                    )
-                    embedding_dimension_reduction[type_data] = (
-                        embedding_reduction_normalize
-                    )
-
-            torch.save(
-                embedding_dimension_reduction, path_embedding_dimension_reduction
-            )
-
+        if method == "umap":
+            reducer = UMAP(n_components=3, random_state=self.seed)
+        elif method == "tsne":
+            reducer = TSNE(n_components=3, random_state=self.seed)
         else:
-            embedding_dimension_reduction = torch.load(
-                path_embedding_dimension_reduction
-            )
+            raise ValueError(f"method must be 'umap' or 'tsne', got {method!r}")
 
+        embedding_dimension_reduction = {
+            split: self.l2_normalization(reducer.fit_transform(embedding))
+            for split, (embedding, _, _) in self.get_pretrained_embedding(pretrained_file).items()
+        }
+        torch.save(embedding_dimension_reduction, path)
         return embedding_dimension_reduction
 
-    def path_embedding_dimension_reduction(
-        self, pretrained_file: str, method: str = "umap"
-    ):
-        """
-        path and name of pretrained mbedding given the pretrained_file and method
-        """
-        # get the pretrained_embedding_name
-        pretrained_file = pretrained_file.split(".pth")[0]
-        name_demension_reduction = (
-            pretrained_file + "_pretrained_embedding" + "_{}".format(method) + ".pth"
-        )
-
-        # path pretrained embedding
-        path_demension_reduction = os.path.join(
-            self.path_pretrained_models_directory, name_demension_reduction
-        )
-
-        return path_demension_reduction
-
-    def l2_normalization(self, embedding):
-        """
-        normalize the embedding (array) to have len 1 each row
-        """
-        # Compute L2 norm for each row: l2 = sqrt (row)
+    @staticmethod
+    def l2_normalization(embedding, eps=1e-10):
+        """Scale every row of ``embedding`` to unit L2 norm."""
         norms = np.linalg.norm(embedding, axis=1, keepdims=True)
+        return embedding / np.maximum(norms, eps)
 
-        # Avoid division by zero (add a small epsilon)
-        epsilon = 1e-10
-        norms = np.maximum(norms, epsilon)
+    def visualize(self, pretrained_file, method="umap", type_data="train", show=True):
+        """Plot the 3-D embedding of one split, coloured by the true label.
 
-        # Normalize each row to have L2 norm = 1
-        normalized_array = embedding / norms
+        Hovering a point shows its true and predicted attribute label. The
+        figure is saved as an HTML file next to the checkpoint.
 
-        return normalized_array
+        Args:
+            pretrained_file (str): Checkpoint file name.
+            method (str): ``"umap"`` or ``"tsne"``.
+            type_data (str): ``"train"``, ``"test"`` or ``"smote"``.
+            show (bool): Open the figure in the browser.
 
-    def visualize(
-        self,
-        pretrained_file: str,
-        method: str = None,
-    ):
-        """Visualize 3D embeddings for multiple datasets."""
-        # Type data to plot
-        type_data = ["smote", "train", "test"]
+        Returns:
+            plotly.graph_objects.Figure: The figure.
+        """
+        embedding = self.dimension_reduction(pretrained_file, method=method)[type_data]
+        _, y_true, y_pred = self.get_pretrained_embedding(pretrained_file)[type_data]
 
-        # Define domains for each plot
-        domains = [
-            dict(x=[0, 0.5], y=[0.5, 1]),  # Top-left
-            dict(x=[0.5, 1], y=[0.5, 1]),  # Top-right
-            dict(x=[0, 0.5], y=[0, 0.5]),  # Bottom-left
-        ]
-
-        # Create a color palette
-        colors = px.colors.qualitative.Plotly
-
-        # Embedding pretrained from the pretrained model
-        embedding_pretrained = self.get_pretrained_embedding(
-            pretrained_file=pretrained_file
+        fig = make_subplots(rows=1, cols=1, subplot_titles=["Label Prediction"], specs=[[{"type": "scatter3d"}]])
+        fig.add_trace(
+            go.Scatter3d(
+                x=embedding[:, 0],
+                y=embedding[:, 1],
+                z=embedding[:, 2],
+                mode="markers",
+                marker=dict(size=3, color=y_true, colorscale="Viridis", colorbar=dict(title="Labels")),
+                name="Label Prediction",
+                customdata=np.stack([y_true, y_pred], axis=-1),
+                hovertemplate=(
+                    "X: %{x:.2f}<br>"
+                    "Y: %{y:.2f}<br>"
+                    "Z: %{z:.2f}<br>"
+                    "True Label: %{customdata[0]}<br>"
+                    "Predicted Label: %{customdata[1]}"
+                ),
+            ),
+            row=1,
+            col=1,
         )
-        hyperparameters = embedding_pretrained["hyperparameters"]
+        fig.update_layout(title=f"Visualize Embedding {type_data} {method}")
 
-        # Check emb_size to determine if dimensionality reduction is needed
-        emb_size = hyperparameters["emb_size"]
-        if emb_size != 3:
-            embedding_dimension_reduction = self.dimension_reduction(
-                pretrained_file=pretrained_file, method=method
-            )
-
-        # Create the figure
-        fig = go.Figure()
-        annotations = []
-
-        # Create each plot for "smote", "train", "test"
-        for idx_plot, typ in enumerate(type_data):
-            y_true = embedding_pretrained[typ][1]
-            y_pred = embedding_pretrained[typ][2]
-
-            if emb_size != 3:
-                embedding = embedding_dimension_reduction[typ]
-            else:
-                embedding = embedding_pretrained[typ][0]
-
-            # Add each label as a scatter plot
-            for label_number, label_strings in self.label_unique().items():
-                indices_this_label_pred = np.where(y_pred == label_number)
-
-                # Indexing for current label
-                embedding_this_label_pred = embedding[indices_this_label_pred]
-                y_pred_this_label_pred = y_pred[indices_this_label_pred]
-                y_true_this_label_pred = y_true[indices_this_label_pred]
-
-                # Add scatter3d for the label
-                fig.add_trace(
-                    go.Scatter3d(
-                        x=embedding_this_label_pred[:, 0],
-                        y=embedding_this_label_pred[:, 1],
-                        z=embedding_this_label_pred[:, 2],
-                        mode="markers",
-                        marker=dict(
-                            size=3,
-                            color=colors[label_number % len(colors)],
-                        ),
-                        customdata=np.stack(
-                            [y_true_this_label_pred, y_pred_this_label_pred], axis=-1
-                        ),
-                        hovertemplate=(
-                            "X: %{x:.2f}<br>"
-                            "Y: %{y:.2f}<br>"
-                            "Z: %{z:.2f}<br>"
-                            "True Label: %{customdata[0]}<br>"
-                            "Predicted Label: %{customdata[1]}"
-                        ),
-                        name=f"{label_number} {label_strings}",
-                        scene=f"scene{idx_plot+1}",
-                    )
-                )
-
-            # Update layout for the current scene
-            fig.update_layout(
-                **{
-                    f"scene{idx_plot+1}": dict(
-                        domain=domains[idx_plot],
-                        xaxis=dict(backgroundcolor="white", gridcolor="lightgrey"),
-                        yaxis=dict(backgroundcolor="white", gridcolor="lightgrey"),
-                        zaxis=dict(backgroundcolor="white", gridcolor="lightgrey"),
-                    )
-                }
-            )
-
-            # Add annotation for the current plot, this is for the title each plot
-            annotations.append(
-                dict(
-                    x=domains[idx_plot]["x"][0]
-                    + (domains[idx_plot]["x"][1] - domains[idx_plot]["x"][0]) / 2,
-                    y=domains[idx_plot]["y"][1] - 0.05,  # Slightly above the subplot
-                    text=typ,  # Subplot name
-                    showarrow=False,
-                    xref="paper",
-                    yref="paper",
-                    font=dict(size=16, color="black"),
-                )
-            )
-
-        # Update the overall layout
-        fig.update_layout(
-            title=f"Visualize Embedding {method}",
-            annotations=annotations,
-        )
-
-        # Show the figure
-        fig.show()
-
-
-# run this script
-if __name__ == "__main__":
-
-    from timeit import default_timer
-
-    start = default_timer()
-
-    # create the seed
-    seed = 1998
-    develop_name = "develop"
-
-    visualize_embedding = VisualizeEmbedding(data_name=develop_name, seed=seed)
-
-    # seed = visualize_embedding.seed
-    # print("seed:", seed)
-
-    pretrained_file = "model_2025_01_26-14_27_11_embsize_3.pth"
-    pretrained_file = "model_2025_01_27-20_55_51_embsize_3.pth"
-
-    # embedding_dimension_reduction_umap = visualize_embedding.dimension_reduction(
-    #     pretrained_file=pretrained_file, method="umap"
-    # )
-
-    # print(embedding_dimension_reduction_umap.keys())
-    # for i in embedding_dimension_reduction_umap:
-
-    #     check = embedding_dimension_reduction_umap[i]
-    #     print("check shape:", check.shape)
-
-    # embedding_dimension_reduction_tsne = visualize_embedding.dimension_reduction(
-    #     pretrained_file=pretrained_file, method="tsne"
-    # )
-
-    # print(embedding_dimension_reduction_tsne.keys())
-
-    fig = visualize_embedding.visualize(pretrained_file=pretrained_file)
-
-    end = default_timer()
-    print(end - start)
+        path_html = os.path.splitext(self.path_pretrained_embedding(pretrained_file, method))[0]
+        fig.write_html(f"{path_html}_{type_data}.html")
+        if show:
+            fig.show()
+        return fig

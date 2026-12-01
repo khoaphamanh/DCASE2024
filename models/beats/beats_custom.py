@@ -1,88 +1,90 @@
+"""Pretrained BEATs encoder with an attentive statistics pooling head."""
+
 import torch
-from torch import nn
-from .beats import BEATs, BEATsConfig
-from torchinfo import summary
 import torch.nn.functional as F
+from torch import nn
+
+from .beats import BEATs, BEATsConfig
+
+# number of BEATs patch tokens for a clip length in seconds (16x16 patches of a 128-bin fbank)
+NUM_PATCHES = {10: 496, 12: 592}
 
 
-# class Attentive Statistcs Pooling, source https://github.com/TaoRuijie/ECAPA-TDNN/blob/main/model.py#L96
 class AttentiveStatisticsPooling(nn.Module):
+    """Attentive statistics pooling over the BEATs features.
+
+    Adapted from ECAPA-TDNN
+    (https://github.com/TaoRuijie/ECAPA-TDNN/blob/main/model.py#L96). The patch
+    tokens are the channels and the 768 feature dimensions are pooled, so the
+    output holds a weighted mean and standard deviation per token.
+
+    Args:
+        input_size (int): Clip length in seconds, 10 or 12.
+    """
+
     def __init__(self, input_size):
         super().__init__()
+        if input_size not in NUM_PATCHES:
+            raise ValueError(f"input_size must be one of {list(NUM_PATCHES)}, got {input_size}")
+        self.input_size = NUM_PATCHES[input_size]
+        self.num_features = 2 * self.input_size
 
-        # input size of the original clip in seconds
-        if input_size == 12:
-            self.input_size = 592
-            self.num_features = 1184
-        elif input_size == 10:
-            self.input_size = 496
-            self.num_features = 992
-
-        # Attentive Statistcs Pooling layer
         self.attention = nn.Sequential(
             nn.Conv1d(self.input_size, 256, kernel_size=1),
             nn.ReLU(),
             nn.BatchNorm1d(256),
-            nn.Tanh(),  # I add this layer
+            nn.Tanh(),  # not in ECAPA-TDNN
             nn.Conv1d(256, self.input_size, kernel_size=1),
             nn.Softmax(dim=2),
         )
         self.bn = nn.BatchNorm1d(num_features=self.num_features)
 
     def forward(self, x):
+        """Pool ``x`` of shape ``(B, num_patches, 768)`` to ``(B, 2 * num_patches)``."""
         w = self.attention(x)
         mu = torch.sum(w * x, dim=2)
         sg = torch.sqrt((torch.sum((x**2) * w, dim=2) - mu**2).clamp(min=1e-4))
-        x = torch.cat((mu, sg), dim=1)
-        x = self.bn(x)
-        return x
+        return self.bn(torch.cat((mu, sg), dim=1))
 
 
-# class custom model
 class BEATsCustom(nn.Module):
+    """BEATs encoder followed by attentive statistics pooling.
+
+    Args:
+        path_state_dict (str): Path of the BEATs checkpoint, e.g. ``BEATs_iter3.pt``.
+        input_size (int): Clip length in seconds, 10 or 12.
+        emb_size (int, optional): Embedding size. A ReLU + linear projection is
+            added unless it is ``None`` or equal to the pooled size.
+    """
+
     def __init__(self, path_state_dict, input_size, emb_size=None):
         super().__init__()
-
-        # beats
         self.path_state_dict = path_state_dict
         self.beats = self.load_beats_model()
 
-        # Attentive Stat Pooling
         self.asp = AttentiveStatisticsPooling(input_size=input_size)
         self.embedding_asp = self.asp.num_features
 
-        # in case embedding is not None
+        # optional projection to emb_size
         self.emb_size = emb_size
-        if emb_size not in [None, self.embedding_asp]:
+        self.use_projection = emb_size not in (None, self.embedding_asp)
+        if self.use_projection:
             self.embedding_output = nn.Sequential(
                 nn.ReLU(),
-                nn.Linear(in_features=self.embedding_asp, out_features=self.emb_size),
+                nn.Linear(in_features=self.embedding_asp, out_features=emb_size),
             )
 
     def load_beats_model(self):
-        # load state_dict
-        beats_state_dict = torch.load(self.path_state_dict)
-        cfg = BEATsConfig(beats_state_dict["cfg"])
-        beats = BEATs(cfg)
-        beats.load_state_dict(state_dict=beats_state_dict["model"])
-
+        """Build BEATs from the checkpoint config and load its pretrained weights."""
+        checkpoint = torch.load(self.path_state_dict, map_location="cpu")
+        beats = BEATs(BEATsConfig(checkpoint["cfg"]))
+        beats.load_state_dict(state_dict=checkpoint["model"])
         return beats
 
-    def forward(self, x=None, input_ids=None, **kwargs):
-
-        # Determine the input tensor
-        if input_ids is not None:
-            x = input_ids
-
-        # beats and asp
+    def forward(self, x):
+        """Map waveforms ``(B, n_samples)`` to unit-length embeddings ``(B, emb_size)``."""
         x = self.beats.extract_features(x)[0]
         x = self.asp(x)
-
-        # change the embedding dim
-        if self.emb_size not in [None, self.embedding_asp]:
+        if self.use_projection:
             x = self.embedding_output(x)
-
-        # normalize x to have length equal to 1
-        x = F.normalize(x)
-
-        return x
+        return F.normalize(x)

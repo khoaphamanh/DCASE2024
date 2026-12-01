@@ -1,0 +1,40 @@
+# python and OS files
+__pycache__/
+*.pyc
+.DS_Store
+.ipynb_checkpoints/
+
+# office lock files
+~$*
+
+# downloaded audio and cached arrays (metadata CSVs in data/develop/ stay tracked)
+data/*/*/
+data/*/*.zip
+data/*/*.npy
+*.zip
+11363076/
+10902294/
+
+# BEATs checkpoint, trained models, cached embeddings and plots
+models/pretrained_models/
+
+# neptune offline runs
+.neptune/
+
+# local smoke test and its outputs
+smoke_test/
+
+# earlier wav2vec 2.0 pipeline and personal notes
+version1/
+note.txt
+
+# papers, photos and third-party repositories
+*.pdf
+*.HEIC
+1_winner/
+slides/
+resources/
+/data_img.png
+
+# scratch notebooks
+visualize/nhap.ipynb
