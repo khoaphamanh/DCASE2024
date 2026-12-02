@@ -24,7 +24,12 @@ python main.py --stage train      # fine-tune BEATs, k-NN anomaly scores, save c
 python main.py --stage visualize --pretrained-file <checkpoint>.pth --method umap --type-data test
 python main.py --help             # all hyperparameters
 ```
-Training logs to [Neptune](https://neptune.ai). Set the `NEPTUNE_API_TOKEN` environment variable, or run with `--neptune-mode offline` (or `debug`) to train without an account. Checkpoints, cached embeddings and HTML plots are saved to `models/pretrained_models/`.
+Training shows a progress bar and prints the accuracies and the AUC/pAUC hmean at every evaluation. Checkpoints, metric histories (`<checkpoint>_history.csv`), cached embeddings and HTML plots are saved to `models/pretrained_models/`.
+
+To explore the data in the browser (dataset overview, clips per attribute, and an audio player with waveform and log-mel spectrogram for every clip), run the Panel app:
+```bash
+python visualize/visualize.py                  # or: panel serve visualize/visualize.py --show
+```
 
 ## Project structure
 ```
@@ -38,7 +43,8 @@ models/
     loss.py                     AdaCos and ArcFace losses
     train.py                    training, k-NN anomaly detection, AUC/pAUC
     visualize_embedding.py      3-D UMAP / t-SNE plots of the embeddings
-visualize/                      data exploration notebook
+visualize/
+    visualize.py                Panel + Plotly app to explore the data
 ```
 
 # Datasets
@@ -49,7 +55,7 @@ In this work, we only use the training data and test data from the **development
 ## Attributes
 ![attribute_img](attribute_img.png)
 
-Each machine will have different attributes (except Gearbox and Slide). The description of the attributes will be shown in the image above. The visualize/visualize.ipynb file will visualize the data as well as each instance in the data set as well as specific information such as machine, domain, attribute and label. Because each instance is audio, users can also listen from this file to find out the difference between normal and anomaly.
+Each machine will have different attributes (except Gearbox and Slide). The description of the attributes will be shown in the image above. The app in visualize/visualize.py visualizes the data as well as each instance in the data set with specific information such as machine, domain, attribute and label. Because each instance is audio, users can also listen to it in the app to find out the difference between normal and anomaly.
 
 ## Idea
 In this work, we are inspired by the Paper Aithu system for first-shot unsupervised anomalous sound detection [[2]](#2) as it is the best performing player and then optimize the parameters in our own way to aim for good results.

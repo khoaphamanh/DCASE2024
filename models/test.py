@@ -4,10 +4,8 @@ from beats.beats_custom import BEATsCustom
 import os
 import numpy as np
 from loss import AdaCosLoss
-from sklearn.metrics import confusion_matrix, accuracy_score
+from sklearn.metrics import accuracy_score
 from torch.utils.data import DataLoader
-import neptune
-from neptune.utils import stringify_unsupported
 from torch.optim.lr_scheduler import (
     LambdaLR,
 )
@@ -149,25 +147,17 @@ class AnomalyDetection(ModelDataPrepraration):
             num_params=num_params,
             num_params_trainable=num_params_trainable,
             n_gpus=self.n_gpus,
-            device=stringify_unsupported(self.device),
+            device=str(self.device),
             vram=self.vram,
         )
 
         # shared dictionary
         if HPO and dict_data_shared is not None:
-            # init run
-            run = neptune.init_run(project=project, api_token=api_token)
-            run_id = run["sys/id"].fetch()
-            print("run_id:", run_id)
-
             dict_data_shared[index_split] = {
                 "smote": dataloader_smote_attribute,
                 "train": dataloader_train_attribute,
                 "test": dataloader_test_attribute,
             }
-            dict_data_shared[f"id_run_{index_split}"] = run_id
-
-            run.stop()
 
             # save model, loss and hyperparameters
             self.save_pretrained_model_loss(
@@ -194,8 +184,6 @@ class AnomalyDetection(ModelDataPrepraration):
 
     def anomaly_detection(
         self,
-        project="DCASE2024/wav-test",
-        api_token="eyJhcGlfYWRkcmVzcyI6Imh0dHBzOi8vYXBwLm5lcHR1bmUuYWkiLCJhcGlfdXJsIjoiaHR0cHM6Ly9hcHAubmVwdHVuZS5haSIsImFwaV9rZXkiOiJiODUwOWJmNy05M2UzLTQ2ZDItYjU2MS0yZWMwNGI1NDI5ZjAifQ==",
         k_smote: int = 5,
         batch_size: int = 8,
         len_factor: float = 0.1,
@@ -224,9 +212,6 @@ class AnomalyDetection(ModelDataPrepraration):
         """
         main function to find the result
         """
-        # init neptune run
-        run = neptune.init_run(project=project, api_token=api_token)
-
         # load data, loss, optimizer and model
         (
             dataloader_smote_attribute,
@@ -264,12 +249,11 @@ class AnomalyDetection(ModelDataPrepraration):
             num_splits=num_splits,
             dict_data_shared=dict_shared,
         )
-        run["hyperparameters"] = hyperparameters
-        run["configuration"] = configuration
+        print("hyperparameters:", hyperparameters)
+        print("configuration:", configuration)
 
         # training attribute classification
         output_training_loop = self.training_loop(
-            run=run,
             dataloader_smote_attribute=dataloader_smote_attribute,
             dataloader_train_attribute=dataloader_train_attribute,
             dataloader_test_attribute=dataloader_test_attribute,
@@ -279,9 +263,6 @@ class AnomalyDetection(ModelDataPrepraration):
             optimizer=optimizer,
             scheduler=scheduler,
         )
-
-        # stop the run
-        run.stop()
 
         # save the pretrained mode, loss, optimizer and hyperparameters
         if not HPO:
@@ -308,7 +289,6 @@ class AnomalyDetection(ModelDataPrepraration):
 
     def training_loop(
         self,
-        run: neptune.init_run,
         dataloader_smote_attribute: DataLoader,
         dataloader_train_attribute: DataLoader,
         dataloader_test_attribute: DataLoader,
@@ -353,7 +333,6 @@ class AnomalyDetection(ModelDataPrepraration):
                 y_pred_label_smote_array,
                 loss_smote_attribute_total,
             ) = self.iteration_loop(
-                run=run,
                 ep=ep,
                 model=model,
                 loss=loss,
@@ -373,7 +352,6 @@ class AnomalyDetection(ModelDataPrepraration):
                     y_pred_label_train_array,
                     _,
                 ) = self.iteration_loop(
-                    run=run,
                     ep=ep,
                     model=model,
                     loss=loss,
@@ -392,7 +370,6 @@ class AnomalyDetection(ModelDataPrepraration):
                 y_pred_label_test_array,
                 _,
             ) = self.iteration_loop(
-                run=run,
                 ep=ep,
                 model=model,
                 loss=loss,
@@ -419,7 +396,7 @@ class AnomalyDetection(ModelDataPrepraration):
                     decision_anomaly_score_test=decision_anomaly_score_test
                 )
                 for typ_l, acc in zip(type_labels_test, accuracy_decisions):
-                    run["{}/accuracy_{}".format("decision", typ_l)].append(acc, step=ep)
+                    print(f"epoch {ep} decision accuracy_{typ_l}: {acc:.4f}")
 
             # anomaly score and hmean
             hmean_img, hmean_total = self.auc_pauc_hmean(
@@ -427,17 +404,16 @@ class AnomalyDetection(ModelDataPrepraration):
                 list_machines=list_machines,
                 y_true_test_array=y_true_test_array,
             )
-
-            # log the hmean image
-            run["score/hmean"].append(hmean_total, step=ep)
-            run["score/auc_pauc_hmean"].append(hmean_img, step=ep)
-            plt.close()
+            plt.close(hmean_img)
+            print(
+                f"epoch {ep} loss_smote_attribute: {loss_smote_attribute_total:.4f}, "
+                f"accuracy: {accuracy_test_dict}, hmean: {hmean_total:.4f}"
+            )
 
             # check pruning for HPO
             if HPO:
                 trial.report(hmean_total, step=index_split * epochs + ep)
                 if trial.should_prune() or np.isnan(loss_smote_attribute_total):
-                    run.stop()
                     raise optuna.exceptions.TrialPruned()
 
         if HPO:
@@ -449,7 +425,6 @@ class AnomalyDetection(ModelDataPrepraration):
 
     def iteration_loop(
         self,
-        run: neptune.init_run,
         ep: int,
         model: nn.Module,
         loss: AdaCosLoss,
@@ -468,7 +443,6 @@ class AnomalyDetection(ModelDataPrepraration):
         batch_size = hyperparameters["batch_size"]
         num_instances_smote = hyperparameters["num_instances_smote"]
         list_machines = hyperparameters["list_machines"]
-        num_iterations_smote = hyperparameters["num_iterations_smote"]
 
         # y_true, y_pred, embedding array
         type_data = type_labels[0].split("_")[0]
@@ -547,50 +521,27 @@ class AnomalyDetection(ModelDataPrepraration):
                     # update scheduler
                     scheduler.step()
 
-                    # log the learning rate
-                    current_lr = optimizer.param_groups[0]["lr"]
-                    run["smote_uniform/current_lr"].append(
-                        current_lr, step=iter_mode + ep * num_iterations_smote
-                    )
-
-            # calculate accuracy, confusion matrix for train and test data
+            # calculate accuracy for train and test data
             if type_data in ["train", "test"]:
                 accuracy_type_labels = self.accuracy_attribute(
                     y_true_array=y_true_array,
                     y_pred_label_array=y_pred_label_array,
                     type_labels=type_labels,
                 )
-                cm = confusion_matrix(
-                    y_true=y_true_array[:, 1], y_pred=y_pred_label_array
-                )
                 # for ignoring error
                 loss_smote_attribute_total = None
 
-            # calculate loss smote total, accuracy, confusion matrix for data smote
+            # calculate loss smote total and accuracy for data smote
             else:
                 accuracy_type_labels = [
                     accuracy_score(y_true=y_true_array, y_pred=y_pred_label_array)
                 ]
 
-                cm = confusion_matrix(y_true=y_true_array, y_pred=y_pred_label_array)
-
                 loss_smote_attribute_total = loss_smote_attribute_total / len(
                     dataloader_attribute
                 )
-                run["{}/loss_smote_attribute".format(type_data)].append(
-                    loss_smote_attribute_total, step=ep
-                )
 
-            cm_img = self.plot_confusion_matrix(cm=cm, type_data=type_data)
-
-            # save metrics in run
-            accuracy_dict = {}
-            for typ_l, acc in zip(type_labels, accuracy_type_labels):
-                run["{}/accuracy_{}".format(type_data, typ_l)].append(acc, step=ep)
-                accuracy_dict[typ_l] = acc
-
-            run["{}/confusion_matrix".format(type_data)].append(cm_img, step=ep)
-            plt.close()
+            accuracy_dict = dict(zip(type_labels, accuracy_type_labels))
 
         return (
             accuracy_dict,
@@ -602,8 +553,6 @@ class AnomalyDetection(ModelDataPrepraration):
 
     def hmean_calculation_one_epoch_hpo(
         self,
-        project: str,
-        api_token: str,
         number_trial: int,
         ep: int,
         index_split: int,
@@ -615,11 +564,6 @@ class AnomalyDetection(ModelDataPrepraration):
         """
         calcualate hmean for one epoch
         """
-        # reinit run
-        print("rund_id hmean calculation")
-        id_run = dict_data_shared[f"id_run_{index_split}"]
-        run = neptune.init_run(project=project, api_token=api_token, with_id=id_run)
-
         # load data for this split
         dataloader_smote_attribute = dict_data_shared[index_split]["smote"]
         dataloader_test_attribute = dict_data_shared[index_split]["test"]
@@ -632,12 +576,11 @@ class AnomalyDetection(ModelDataPrepraration):
             self.load_pretrained_model(pretrained_path=pretrained_path)
         )
 
-        # log the hyperaparameters, configuration and name trial
+        # print the hyperaparameters, configuration and name trial
+        name_trial = f"trial {number_trial} split {index_split}"
         if ep == 0:
-            name_trial = f"trial {number_trial} split {index_split}"
-            run["name_trial"] = name_trial
-            run["hyperparameters"] = hyperparameters
-            run["configuration"] = configuration
+            print(f"{name_trial} hyperparameters:", hyperparameters)
+            print(f"{name_trial} configuration:", configuration)
 
         # type_labels for iteration loop
         type_labels_test = [
@@ -656,7 +599,6 @@ class AnomalyDetection(ModelDataPrepraration):
             y_pred_label_smote_array,
             loss_smote_attribute_total,
         ) = self.iteration_loop(
-            run=run,
             ep=ep,
             model=model,
             loss=loss,
@@ -675,7 +617,6 @@ class AnomalyDetection(ModelDataPrepraration):
             y_pred_label_test_array,
             _,
         ) = self.iteration_loop(
-            run=run,
             ep=ep,
             model=model,
             loss=loss,
@@ -699,24 +640,17 @@ class AnomalyDetection(ModelDataPrepraration):
         # update scheduler
         scheduler.step()
 
-        # log the learning rate
-        current_lr = optimizer.param_groups[0]["lr"]
-        run["smote_uniform/current_lr"].append(current_lr, step=ep)
-
         # anomaly score and hmean
         hmean_img, hmean_total = self.auc_pauc_hmean(
             decision_anomaly_score_test=decision_anomaly_score_test,
             list_machines=list_machines,
             y_true_test_array=y_true_test_array,
         )
-
-        # log the hmean image
-        run["score/hmean"].append(hmean_total, step=ep)
-        run["score/auc_pauc_hmean"].append(hmean_img, step=ep)
-        plt.close()
-
-        # stop the run
-        run.stop()
+        plt.close(hmean_img)
+        print(
+            f"{name_trial} epoch {ep} loss_smote_attribute: {loss_smote_attribute_total:.4f}, "
+            f"lr: {optimizer.param_groups[0]['lr']:.2e}, hmean: {hmean_total:.4f}"
+        )
 
         # Save updated model and optimizer
         self.save_pretrained_model_loss(
@@ -736,8 +670,6 @@ class AnomalyDetection(ModelDataPrepraration):
     def run_hmean_calculation_one_epoch_hpo(
         self,
         list_machines_combinations: list,
-        project: str,
-        api_token: str,
         number_trial: int,
         ep: int,
         k_neighbors: int,
@@ -756,8 +688,6 @@ class AnomalyDetection(ModelDataPrepraration):
             p = multiprocessing.Process(
                 target=self.hmean_calculation_one_epoch_hpo,
                 args=(
-                    project,
-                    api_token,
                     number_trial,
                     ep,
                     index_split,
@@ -777,8 +707,6 @@ class AnomalyDetection(ModelDataPrepraration):
 
     def cross_validation(
         self,
-        project="DCASE2024/wav-test",
-        api_token="eyJhcGlfYWRkcmVzcyI6Imh0dHBzOi8vYXBwLm5lcHR1bmUuYWkiLCJhcGlfdXJsIjoiaHR0cHM6Ly9hcHAubmVwdHVuZS5haSIsImFwaV9rZXkiOiJiODUwOWJmNy05M2UzLTQ2ZDItYjU2MS0yZWMwNGI1NDI5ZjAifQ==",
         k_smote: int = 5,
         batch_size: int = 8,
         epochs: int = 50,
@@ -843,8 +771,6 @@ class AnomalyDetection(ModelDataPrepraration):
         for ep in range(epochs):
 
             hmean_test_this_epoch = self.run_hmean_calculation_one_epoch_hpo(
-                project=project,
-                api_token=api_token,
                 list_machines_combinations=list_machines_combinations,
                 number_trial=trial.number,
                 ep=ep,
@@ -879,8 +805,6 @@ if __name__ == "__main__":
     test model anomaly detection
     """
     # hyperaparameter
-    project = "DCASE2024/wav-test"
-    api_token = "eyJhcGlfYWRkcmVzcyI6Imh0dHBzOi8vYXBwLm5lcHR1bmUuYWkiLCJhcGlfdXJsIjoiaHR0cHM6Ly9hcHAubmVwdHVuZS5haSIsImFwaV9rZXkiOiJiODUwOWJmNy05M2UzLTQ2ZDItYjU2MS0yZWMwNGI1NDI5ZjAifQ=="
     k_smote: int = 5
     batch_size: int = 12
     len_factor: float = 1.0
@@ -948,8 +872,6 @@ if __name__ == "__main__":
         n_trials_total = 100
 
         # fix hyperparameters
-        project = "DCASE2024/dcase-HPO"
-        api_token = "eyJhcGlfYWRkcmVzcyI6Imh0dHBzOi8vYXBwLm5lcHR1bmUuYWkiLCJhcGlfdXJsIjoiaHR0cHM6Ly9hcHAubmVwdHVuZS5haSIsImFwaV9rZXkiOiJiODUwOWJmNy05M2UzLTQ2ZDItYjU2MS0yZWMwNGI1NDI5ZjAifQ=="
         k_smote = 5
         batch_size = 12
         num_train_machines = 5
@@ -991,8 +913,6 @@ if __name__ == "__main__":
 
             # mean for cv
             hmean_cv = ad.cross_validation(
-                project=project,
-                api_token=api_token,
                 k_smote=k_smote,
                 batch_size=batch_size,
                 len_factor=len_factor,
@@ -1071,8 +991,6 @@ if __name__ == "__main__":
 
             # apply the best hyperparamters for final test
             ad.anomaly_detection(
-                project=project,
-                api_token=api_token,
                 k_smote=k_smote,
                 batch_size=batch_size,
                 num_train_machines=num_train_machines,
@@ -1082,8 +1000,6 @@ if __name__ == "__main__":
 
     else:
         ad.anomaly_detection(
-            project=project,
-            api_token=api_token,
             k_smote=k_smote,
             lora=lora,
             r=r,

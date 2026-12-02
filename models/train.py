@@ -3,24 +3,25 @@
 BEATs is fine-tuned to classify machine attributes on the SMOTE-balanced
 training data. A test clip is scored by the k-NN cosine distance to the
 training clips of its predicted attribute class.
+
+Metrics are collected in a history ``{name: [(step, value), ...]}``, printed
+during training and saved with the checkpoint and as ``<checkpoint>_history.csv``.
 """
 
 import os
 from datetime import datetime
 
-import matplotlib.pyplot as plt
-import neptune
 import numpy as np
-import seaborn as sns
+import pandas as pd
 import torch
-from neptune.utils import stringify_unsupported
 from scipy.stats import hmean
-from sklearn.metrics import accuracy_score, confusion_matrix, roc_auc_score, roc_curve
+from sklearn.metrics import accuracy_score, roc_auc_score
 from sklearn.neighbors import NearestNeighbors
 from sklearn.preprocessing import StandardScaler
 from torch import nn
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
+from tqdm import tqdm
 
 from data.preprocessing import DataPreprocessing
 from models.beats.beats_custom import BEATsCustom
@@ -34,6 +35,16 @@ TYPE_LABELS_SMOTE = ["SmoteAttributeKNN"]  # SMOTE data has no ids, one group on
 
 MIN_ACCURACY_KNN = 0.9  # minimum attribute accuracy before the k-NN detector is fitted
 SMALL_VRAM_GB = 23  # GPUs below this use smaller batches with more accumulation
+
+
+def log_metric(history, name, value, step):
+    """Append ``(step, value)`` to the metric ``name`` of ``history``."""
+    history.setdefault(name, []).append((int(step), float(value)))
+
+
+def format_metrics(metrics):
+    """Return ``"name value, ..."`` with four decimals."""
+    return ", ".join(f"{name} {value:.4f}" for name, value in metrics.items())
 
 
 class AnomalyDetection(DataPreprocessing):
@@ -162,7 +173,6 @@ class AnomalyDetection(DataPreprocessing):
 
     def anomaly_detection(
         self,
-        project,
         k_smote,
         batch_size,
         num_instances,
@@ -174,17 +184,14 @@ class AnomalyDetection(DataPreprocessing):
         margin=None,
         scale=None,
         emb_size=None,
-        api_token=None,
-        neptune_mode="async",
         eval_every=50,
     ):
-        """Train the model, log to Neptune and save the checkpoint.
+        """Train the model and save the checkpoint with its metric history.
 
         On GPUs with less than ``SMALL_VRAM_GB`` the batch size is set to 8,
         gradient accumulation to 32 and warm-up to 480 batches.
 
         Args:
-            project (str): Neptune project, e.g. ``"workspace/project"``.
             k_smote (int): Number of SMOTE neighbours.
             batch_size (int): Batch size.
             num_instances (int): Number of training samples drawn in total.
@@ -196,8 +203,6 @@ class AnomalyDetection(DataPreprocessing):
             margin (float, optional): ArcFace margin.
             scale (float, optional): ArcFace scale.
             emb_size (int, optional): Embedding size, defaults to the pooled size.
-            api_token (str, optional): Neptune API token, defaults to ``$NEPTUNE_API_TOKEN``.
-            neptune_mode (str): Neptune mode, e.g. ``"async"``, ``"offline"`` or ``"debug"``.
             eval_every (int): Evaluate every ``eval_every`` optimizer steps.
 
         Returns:
@@ -205,8 +210,6 @@ class AnomalyDetection(DataPreprocessing):
         """
         if self.small_gpu:
             step_warmup, batch_size, step_accumulation = 480, 8, 32
-
-        run = neptune.init_run(project=project, api_token=api_token, mode=neptune_mode)
 
         # data
         dataset_smote, dataset_train, dataset_test = self.load_dataset_tensor(k_smote=k_smote)
@@ -235,7 +238,7 @@ class AnomalyDetection(DataPreprocessing):
 
         scheduler = LambdaLR(optimizer, lr_lambda=lr_lambda)
 
-        # log hyperparameters (they also form the checkpoint name) and configuration
+        # hyperparameters (they also form the checkpoint name) and configuration
         hyperparameters = {
             "k_smote": k_smote,
             "batch_size": batch_size,
@@ -252,21 +255,21 @@ class AnomalyDetection(DataPreprocessing):
             hyperparameters["margin"] = loss.margin
             hyperparameters["scale"] = loss.scale
         hyperparameters["model_name"] = self.model_name(hyperparameters)
-        run["hyperparameters"] = hyperparameters
-        run["configuration"] = stringify_unsupported(
-            {
-                "seed": self.seed,
-                "num_params": num_params,
-                "n_gpus": self.n_gpus,
-                "device": str(self.device),
-                "gpu_name": self.gpu_name,
-                "vram": self.vram,
-                "eval_every": eval_every,
-            }
-        )
+        configuration = {
+            "seed": self.seed,
+            "num_params": num_params,
+            "n_gpus": self.n_gpus,
+            "device": str(self.device),
+            "gpu_name": self.gpu_name,
+            "vram": self.vram,
+            "eval_every": eval_every,
+        }
+        print(f"hyperparameters: {hyperparameters}")
+        print(f"configuration: {configuration}")
 
+        history = {}
         model, loss, optimizer, knn_train = self.training_loop(
-            run=run,
+            history=history,
             dataloader_smote_uniform=dataloader_smote_uniform,
             dataloader_smote_attribute=dataloader_smote_attribute,
             dataloader_train_attribute=dataloader_train_attribute,
@@ -284,13 +287,14 @@ class AnomalyDetection(DataPreprocessing):
             optimizer=optimizer,
             knn_pretrained=knn_train,
             hyperparameters=hyperparameters,
+            configuration=configuration,
+            history=history,
         )
-        run.stop()
         return hyperparameters["model_name"]
 
     def training_loop(
         self,
-        run,
+        history,
         dataloader_smote_uniform,
         dataloader_smote_attribute,
         dataloader_train_attribute,
@@ -309,7 +313,7 @@ class AnomalyDetection(DataPreprocessing):
         optimizer steps :meth:`evaluate` is called.
 
         Args:
-            run (neptune.Run): Neptune run for logging.
+            history (dict): Metric history, filled in place.
             dataloader_smote_uniform (DataLoader): Class-balanced training batches.
             dataloader_smote_attribute (DataLoader): SMOTE data in order.
             dataloader_train_attribute (DataLoader): Train data in order.
@@ -333,7 +337,8 @@ class AnomalyDetection(DataPreprocessing):
 
         model.train()
         loss.train()
-        for iteration, (X, y) in enumerate(dataloader_smote_uniform):
+        progress = tqdm(dataloader_smote_uniform, desc="training", unit="batch")
+        for iteration, (X, y) in enumerate(progress):
             X, y = X.to(self.device), y.to(self.device)
             loss_batch = loss(model(X), y)
             loss_batch.backward()
@@ -343,14 +348,16 @@ class AnomalyDetection(DataPreprocessing):
             if (iteration + 1) % step_accumulation == 0:
                 optimizer.step()
                 optimizer.zero_grad()
-                run["smote_uniform/loss_smote_total"].append(loss_total / step_accumulation, step=iteration)
+                loss_mean = loss_total / step_accumulation
+                log_metric(history, "smote_uniform/loss_smote_total", loss_mean, iteration)
+                progress.set_postfix(loss=f"{loss_mean:.4f}", lr=f"{optimizer.param_groups[0]['lr']:.2e}")
                 loss_total = 0.0
 
             scheduler.step()
 
             if (iteration + 1) % step_eval == 0:
                 knn = self.evaluate(
-                    run=run,
+                    history=history,
                     iteration=iteration,
                     model=model,
                     loss=loss,
@@ -363,13 +370,13 @@ class AnomalyDetection(DataPreprocessing):
                 model.train()
                 loss.train()
 
-            run["smote_uniform/current_lr"].append(optimizer.param_groups[0]["lr"], step=iteration)
+            log_metric(history, "smote_uniform/current_lr", optimizer.param_groups[0]["lr"], iteration)
 
         return model, loss, optimizer, knn_train
 
     def evaluate(
         self,
-        run,
+        history,
         iteration,
         model,
         loss,
@@ -378,14 +385,14 @@ class AnomalyDetection(DataPreprocessing):
         dataloader_test_attribute,
         k_neighbors,
     ):
-        """Log attribute accuracies and, for an accurate model, anomaly scores.
+        """Log and print attribute accuracies and, for an accurate model, anomaly scores.
 
         The k-NN detector is fitted only if every train and SMOTE accuracy is
         above ``MIN_ACCURACY_KNN``; then the decision accuracy and the
-        AUC/pAUC hmean on the test data are logged.
+        AUC/pAUC scores on the test data are logged.
 
         Args:
-            run (neptune.Run): Neptune run for logging.
+            history (dict): Metric history, filled in place.
             iteration (int): Current training iteration, used as log step.
             model (nn.Module): Embedding model.
             loss (AdaCosLoss | ArcFaceLoss): Classification loss.
@@ -399,16 +406,17 @@ class AnomalyDetection(DataPreprocessing):
             the accuracy check failed.
         """
         accuracy_train, _, _, _ = self.evaluation_mode(
-            run, iteration, model, loss, dataloader_train_attribute, TYPE_LABELS_TRAIN
+            history, iteration, model, loss, dataloader_train_attribute, TYPE_LABELS_TRAIN
         )
-        _, embedding_test, y_true_test, y_pred_test = self.evaluation_mode(
-            run, iteration, model, loss, dataloader_test_attribute, TYPE_LABELS_TEST
+        accuracy_test, embedding_test, y_true_test, y_pred_test = self.evaluation_mode(
+            history, iteration, model, loss, dataloader_test_attribute, TYPE_LABELS_TEST
         )
+        tqdm.write(f"iteration {iteration + 1} accuracy: {format_metrics({**accuracy_train, **accuracy_test})}")
         if not all(acc > MIN_ACCURACY_KNN for acc in accuracy_train.values()):
             return None
 
         accuracy_smote, embedding_smote, _, y_pred_smote = self.evaluation_mode(
-            run, iteration, model, loss, dataloader_smote_attribute, TYPE_LABELS_SMOTE
+            history, iteration, model, loss, dataloader_smote_attribute, TYPE_LABELS_SMOTE
         )
         if not all(acc > MIN_ACCURACY_KNN for acc in accuracy_smote.values()):
             return None
@@ -424,12 +432,12 @@ class AnomalyDetection(DataPreprocessing):
 
         accuracy_decisions = self.accuracy_decision(decision_anomaly_score_test)
         for typ_l, acc in zip(TYPE_LABELS_TEST, accuracy_decisions):
-            run[f"decision/accuracy_{typ_l}"].append(acc, step=iteration)
+            log_metric(history, f"decision/accuracy_{typ_l}", acc, iteration)
 
-        hmean_img, hmean_total = self.auc_pauc_hmean(decision_anomaly_score_test)
-        run["score/hmean"].append(hmean_total, step=iteration)
-        run["score/auc_pauc_hmean"].append(hmean_img, step=iteration)
-        plt.close(hmean_img)
+        scores = self.auc_pauc_hmean(decision_anomaly_score_test)
+        for name, score in scores.items():
+            log_metric(history, f"score/{name}", score, iteration)
+        tqdm.write(f"iteration {iteration + 1} score: hmean {scores['hmean']:.4f}, hmean_2 {scores['hmean_2']:.4f}")
 
         return knn_train
 
@@ -462,14 +470,14 @@ class AnomalyDetection(DataPreprocessing):
 
         return np.concatenate(embeddings).astype(np.float64), np.concatenate(y_trues), np.concatenate(y_preds)
 
-    def evaluation_mode(self, run, iteration, model, loss, dataloader_attribute, type_labels):
-        """Predict a dataset and log its attribute accuracies and confusion matrix.
+    def evaluation_mode(self, history, iteration, model, loss, dataloader_attribute, type_labels):
+        """Predict a dataset and log its attribute accuracies.
 
         Metrics are logged under ``<split>/...`` where ``<split>`` is the first
         word of ``type_labels[0]``.
 
         Args:
-            run (neptune.Run): Neptune run for logging.
+            history (dict): Metric history, filled in place.
             iteration (int): Current training iteration, used as log step.
             model (nn.Module): Embedding model.
             loss (AdaCosLoss | ArcFaceLoss): Classification loss.
@@ -485,18 +493,12 @@ class AnomalyDetection(DataPreprocessing):
 
         if y_true.ndim == 2:  # [id, attribute, condition]: accuracy per id group
             accuracies = self.accuracy_attribute(y_true, y_pred, type_labels)
-            y_attribute = y_true[:, 1]
         else:  # SMOTE: attribute only
             accuracies = [accuracy_score(y_true=y_true, y_pred=y_pred)]
-            y_attribute = y_true
 
         accuracy_dict = dict(zip(type_labels, accuracies))
         for typ_l, acc in accuracy_dict.items():
-            run[f"{type_data}/accuracy_{typ_l}"].append(acc, step=iteration)
-
-        cm_img = self.plot_confusion_matrix(confusion_matrix(y_true=y_attribute, y_pred=y_pred), type_data)
-        run[f"{type_data}/confusion_matrix"].append(cm_img, step=iteration)
-        plt.close(cm_img)
+            log_metric(history, f"{type_data}/accuracy_{typ_l}", acc, iteration)
 
         return accuracy_dict, embedding, y_true, y_pred
 
@@ -526,16 +528,6 @@ class AnomalyDetection(DataPreprocessing):
         """
         ids = y_true_array[:, 0]
         return [np.where(np.isin(ids, self.id_timeseries_analysis(keys=typ)))[0] for typ in type_labels]
-
-    @staticmethod
-    def plot_confusion_matrix(cm, type_data="train"):
-        """Return a heat map figure of the confusion matrix ``cm``."""
-        fig = plt.figure(figsize=(35, 16))
-        sns.heatmap(cm, annot=True, fmt="d", cmap="Blues", cbar=False)
-        plt.title(f"Confusion Matrix {type_data}", fontsize=18)
-        plt.xlabel("Predicted Labels", fontsize=15)
-        plt.ylabel("True Labels", fontsize=15)
-        return fig
 
     def decision_knn(
         self,
@@ -618,10 +610,10 @@ class AnomalyDetection(DataPreprocessing):
         ]
 
     def auc_pauc_hmean(self, decision_anomaly_score_test, max_fpr=0.1):
-        """Plot ROC curves and compute the harmonic mean of AUC and pAUC.
+        """Compute AUC, pAUC and their harmonic mean.
 
         AUC and pAUC (FPR up to ``max_fpr``) are computed for every
-        machine/domain group and pAUC also for every machine. ``hmean_1``
+        machine/domain group and pAUC also for every machine. ``hmean``
         combines the machine/domain AUCs and pAUCs, ``hmean_2`` the
         machine/domain AUCs with the per-machine pAUCs.
 
@@ -630,57 +622,51 @@ class AnomalyDetection(DataPreprocessing):
             max_fpr (float): Upper FPR limit of the pAUC.
 
         Returns:
-            tuple[matplotlib.figure.Figure, float]: ROC figure (``hmean_1`` and
-            ``hmean_2`` in its title) and ``hmean_1``.
+            dict[str, float]: ``auc_<machine>_<domain>``, ``pauc_<machine>_<domain>``,
+            ``pauc_<machine>``, ``hmean`` and ``hmean_2``.
         """
         y_true_test_condition_array = self.true_test_condition_array()
         indices = self.get_indices(y_true_test_condition_array, self.type_labels_hmean)
 
-        n_cols = len(self.machines)
-        n_rows = -(-len(self.type_labels_hmean) // n_cols)
-        fig, axes = plt.subplots(n_rows, n_cols, figsize=(25, 20))
-
-        auc_test, pauc_test_1, pauc_test_2 = [], [], []
-        for ax, test_machine_domain, idx in zip(axes.flatten(), self.type_labels_hmean, indices):
+        scores, auc_test, pauc_test_1, pauc_test_2 = {}, [], [], []
+        for test_group, idx in zip(self.type_labels_hmean, indices):
             y_true = y_true_test_condition_array[idx, 1]
-            y_pred = decision_anomaly_score_test[idx, 1]
             y_score = decision_anomaly_score_test[idx, 2]
+            group = test_group.removeprefix("test_")
 
-            fpr, tpr, _ = roc_curve(y_true=y_true, y_score=y_score)
-            auc = roc_auc_score(y_true=y_true, y_score=y_score)
             pauc = roc_auc_score(y_true=y_true, y_score=y_score, max_fpr=max_fpr)
-            per_domain = test_machine_domain in self.type_labels_hmean_1
-
-            # ROC curve with the pAUC region shaded
-            ax.plot(fpr, tpr, label=f"{'AUC_12' if per_domain else 'AUC'} {auc:.4f}")
-            ax.fill_between(
-                fpr,
-                tpr,
-                where=fpr <= max_fpr,
-                color="orange",
-                alpha=0.3,
-                label=f"{'PAUC_1' if per_domain else 'PAUC_2'} {pauc:.4f}",
-            )
-            accuracy = accuracy_score(y_true=y_true, y_pred=y_pred)
-            ax.set_title(f"{test_machine_domain}\nacc {accuracy:.4f}")
-            ax.set_xlabel("FPR")
-            ax.set_ylabel("TPR")
-            ax.legend(loc="lower right")
-
-            if per_domain:
+            scores[f"pauc_{group}"] = pauc
+            if test_group in self.type_labels_hmean_1:  # machine and domain
+                auc = roc_auc_score(y_true=y_true, y_score=y_score)
+                scores[f"auc_{group}"] = auc
                 auc_test.append(auc)
                 pauc_test_1.append(pauc)
-            else:
+            else:  # machine
                 pauc_test_2.append(pauc)
 
-        hmean_total_1 = hmean(auc_test + pauc_test_1)
-        hmean_total_2 = hmean(auc_test + pauc_test_2)
-        fig.suptitle(f"Hmean_1 {hmean_total_1:.4f} Hmean_2 {hmean_total_2:.4f}")
+        scores["hmean"] = hmean(auc_test + pauc_test_1)
+        scores["hmean_2"] = hmean(auc_test + pauc_test_2)
+        return scores
 
-        return fig, hmean_total_1
+    @staticmethod
+    def history_frame(history):
+        """Return the metric history as a table with columns ``metric``, ``step`` and ``value``."""
+        rows = [(name, step, value) for name, values in history.items() for step, value in values]
+        return pd.DataFrame(rows, columns=["metric", "step", "value"])
 
-    def save_pretrained_model_loss(self, model_pretrained, loss_pretrained, optimizer, knn_pretrained, hyperparameters):
-        """Save the trained model, loss, optimizer, k-NN models and hyperparameters.
+    def save_pretrained_model_loss(
+        self,
+        model_pretrained,
+        loss_pretrained,
+        optimizer,
+        knn_pretrained,
+        hyperparameters,
+        configuration=None,
+        history=None,
+    ):
+        """Save the trained model, loss, optimizer, k-NN models, hyperparameters and metrics.
+
+        The metric history is also written to ``<checkpoint>_history.csv``.
 
         Args:
             model_pretrained (nn.Module): Trained model, optionally wrapped in DataParallel.
@@ -688,6 +674,8 @@ class AnomalyDetection(DataPreprocessing):
             optimizer (torch.optim.Optimizer): Optimizer.
             knn_pretrained (list[NearestNeighbors] | None): k-NN model per class.
             hyperparameters (dict): Hyperparameters including ``model_name``.
+            configuration (dict, optional): Seed, device and model size.
+            history (dict, optional): Metric history ``{name: [(step, value), ...]}``.
 
         Returns:
             str: Path of the checkpoint.
@@ -703,8 +691,15 @@ class AnomalyDetection(DataPreprocessing):
                 "optimizer_state_dict": optimizer.state_dict(),
                 "knn_pretrained": knn_pretrained,
                 "hyperparameters": hyperparameters,
+                "configuration": configuration,
+                "history": history,
             },
             path_pretrained_model_loss,
         )
         print(f"pretrained model, loss, optimizer and hyperparameters saved to {path_pretrained_model_loss}")
+
+        if history:
+            path_history = os.path.splitext(path_pretrained_model_loss)[0] + "_history.csv"
+            self.history_frame(history).to_csv(path_history, index=False)
+            print(f"metric history saved to {path_history}")
         return path_pretrained_model_loss

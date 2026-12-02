@@ -6,8 +6,8 @@ Examples:
     python main.py --stage train --loss-type arcface   # train and save a checkpoint
     python main.py --stage visualize --pretrained-file <checkpoint>.pth --method tsne
 
-Training logs to Neptune. Set ``NEPTUNE_API_TOKEN`` or use
-``--neptune-mode offline`` / ``--neptune-mode debug`` to run without an account.
+Training prints its metrics and saves them next to the checkpoint as
+``<checkpoint>_history.csv``.
 """
 
 import argparse
@@ -57,10 +57,6 @@ def parse_args():
     train.add_argument("--margin", type=float, help="ArcFace margin (default: 0.5)")
     train.add_argument("--scale", type=float, help="ArcFace scale (default: 64)")
     train.add_argument("--eval-every", type=int, default=50, help="evaluate every N optimizer steps")
-    train.add_argument("--neptune-project", default="DCASE2024/wav-test", help="Neptune project")
-    train.add_argument(
-        "--neptune-mode", choices=["async", "sync", "offline", "debug"], default="async", help="Neptune mode"
-    )
 
     visualize = parser.add_argument_group("visualisation")
     visualize.add_argument(
@@ -96,7 +92,6 @@ def train(args):
         data_name=args.data_name, seed=args.seed, data_root=args.data_root, pretrained_dir=args.pretrained_dir
     )
     return anomaly_detection.anomaly_detection(
-        project=args.neptune_project,
         k_smote=args.k_smote,
         batch_size=args.batch_size,
         num_instances=args.num_instances,
@@ -108,7 +103,6 @@ def train(args):
         margin=args.margin,
         scale=args.scale,
         emb_size=args.emb_size,
-        neptune_mode=args.neptune_mode,
         eval_every=args.eval_every,
     )
 

@@ -2,7 +2,6 @@
 __pycache__/
 *.pyc
 .DS_Store
-.ipynb_checkpoints/
 
 # office lock files
 ~$*
@@ -15,11 +14,8 @@ data/*/*.npy
 11363076/
 10902294/
 
-# BEATs checkpoint, trained models, cached embeddings and plots
+# BEATs checkpoint, trained models, metric histories, cached embeddings and plots
 models/pretrained_models/
-
-# neptune offline runs
-.neptune/
 
 # local smoke test and its outputs
 smoke_test/
@@ -36,5 +32,5 @@ slides/
 resources/
 /data_img.png
 
-# scratch notebooks
-visualize/nhap.ipynb
+# notebooks are not used, see visualize/visualize.py
+*.ipynb
