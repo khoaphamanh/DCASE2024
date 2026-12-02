@@ -9,6 +9,8 @@ cd path/to/your/directory
 git clone git@github.com:khoaphamanh/DCASE2024.git
 cd DCASE2024
 ```
+The project uses **Python 3.11** (3.11.7, pinned in `environment.yml`). Keep this version: newer Panel releases (1.10 and later) need Python 3.12, so the environment pins Panel 1.9.6.
+
 Next, you need to install Anaconda/Miniconda on your computer. After that, create a virtual environment and install the required frameworks using the following commands:
 ```bash
 conda env create -f environment.yml
